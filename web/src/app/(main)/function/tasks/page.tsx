@@ -436,7 +436,7 @@ export default function TasksPage() {
   const [statusFilter, setStatusFilter] = React.useState<TaskStatus | "all">("all");
   const [categoryFilter, setCategoryFilter] = React.useState("all");
   const [filtersHydrated, setFiltersHydrated] = React.useState(false);
-  const [sortPreference, setSortPreference] = useStoredSortPreference(
+  const [sortPreference, setSortPreference, sortHydrated] = useStoredSortPreference(
     TASK_SORT_PREFERENCE_KEY,
     TASK_SORT_FIELDS,
     "id",
@@ -621,10 +621,15 @@ export default function TasksPage() {
   // re-render the whole page for nothing. Bail out when it matches.
   const lastRef = React.useRef<string>("");
 
+  // 请求序号防竞态：晚到的旧响应不得覆盖新筛选下的新数据（内部版 v0.12.63 取长）。
+  const taskLoadSeq = React.useRef(0);
+
   const load = React.useCallback(() => {
+    const seq = ++taskLoadSeq.current;
     api
       .tasks()
       .then((r) => {
+        if (seq !== taskLoadSeq.current) return;
         const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
         const sig = JSON.stringify(next);
         if (sig === lastRef.current) return;
@@ -648,12 +653,17 @@ export default function TasksPage() {
       });
   }, []);
 
+  // 偏好水合完成前不发首查：否则先用默认排序拉一页，再被水合后的条件覆盖，
+  // 后退/刷新时短暂显示错误列表（内部版 v0.12.63 取长）。
+  const preferencesReady = filtersHydrated && sortHydrated;
+
   React.useEffect(() => {
+    if (!preferencesReady) return;
     load();
     loadCategories();
     const i = setInterval(load, POLL_MS);
     return () => clearInterval(i);
-  }, [load, loadCategories]);
+  }, [preferencesReady, load, loadCategories]);
 
   const refreshCategoriesAndTasks = React.useCallback(() => {
     lastRef.current = "";
