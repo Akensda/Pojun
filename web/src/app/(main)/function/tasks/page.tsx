@@ -1360,7 +1360,7 @@ export default function TasksPage() {
                         >
                           {t("tasks.table.token")}
                         </TableHead>
-                        <TableHead className="sticky right-0 z-10 w-44 bg-card text-right shadow-[-1px_0_0_0_var(--border)]">
+                        <TableHead className="sticky right-0 z-10 w-60 bg-card text-right shadow-[-1px_0_0_0_var(--border)]">
                           {t("common.actions")}
                         </TableHead>
                       </TableRow>
