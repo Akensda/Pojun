@@ -241,9 +241,14 @@ func (e *Engine) tryAutopilotExtend(t *Task, cfg autopilotConfig) bool {
 }
 
 // suppressAutopilotSettle 判断某收尾原因是否应被自主推进抑制。
-// 只抑制「没进展」类判据；goal_met / timeout（延长用尽）照旧。
+// 只抑制「没进展」类判据；goal_met / timeout（延长用尽）/ manual_finish 照旧。
 func suppressAutopilotSettle(t *Task, reason string) bool {
 	if t == nil || !t.AutopilotEnabled() {
+		return false
+	}
+	if reason == "manual_finish" {
+		// 人工显式结束（内部版 v0.12.66 取长）：运营者的收口指令不受自主推进抑制，
+		// 否则目标被外部条件阻塞时任务永不终态、无限烧 LLM。
 		return false
 	}
 	switch reason {

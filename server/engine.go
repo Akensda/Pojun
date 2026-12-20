@@ -1301,7 +1301,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				t.clearSettle()
 				log.Printf("[autopilot] task %s 忽略收尾判据 %s，继续规划", t.ID, reason)
 				_ = e.m.pg.InsertAutopilotEvent(t.ID, "settle_suppressed", "自主推进：忽略 "+reason+" 收尾判据")
-			} else if reason != "auto_rounds" && t.hasPendingFreshDirection() {
+			} else if reason != "auto_rounds" && reason != "manual_finish" && t.hasPendingFreshDirection() {
+				// manual_finish 是人工显式收口（批四 P1）：不允许被新方向重置，否则
+				// 人工结束后任务又被 fresh direction 拉回规划、autopilot 无限循环重现。
 				t.clearSettle()
 				if err := e.m.pg.ResetTaskProgress(t.ID); err != nil {
 					log.Printf("[auto-finish] task %s 新目标重置进度失败: %v", t.ID, err)
