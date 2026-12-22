@@ -23,6 +23,8 @@ import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { TerminalNoticeCard } from "@/components/terminal-notice-card";
+import { looksLikeTerminalNotice } from "@/lib/terminal-notice";
 import { api } from "@/lib/api";
 import { tfNow } from "@/lib/i18n/now";
 import type { Activity, InterceptPending } from "@/lib/types";
@@ -703,11 +705,18 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: num
           (step.is_error ? "text-red-600 text-sm dark:text-red-400" : "")
         }
       >
-        {step.is_error ? (
-          <span className="whitespace-pre-wrap">{full ?? step.summary}</span>
-        ) : (
-          <Markdown text={full ?? step.summary} />
-        )}
+        {(() => {
+          // 中断/错误结果结构化卡片（内部版 v0.12.69 取长，批六）：looksLike 命中的
+          // 中断 Markdown 走卡片（原因码五语、部分输出折叠），其余照旧。
+          const text = full ?? step.summary;
+          if (step.is_error && looksLikeTerminalNotice(text)) {
+            return <TerminalNoticeCard text={text} isError />;
+          }
+          if (step.is_error) {
+            return <span className="whitespace-pre-wrap">{text}</span>;
+          }
+          return <Markdown text={text} />;
+        })()}
       </div>
       <ActivityTime ts={step.ts} />
     </div>
