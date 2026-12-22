@@ -145,6 +145,11 @@ func (e *Engine) autopilotTick(now time.Time) {
 		if !e.Started(id) || e.IsDeleting(id) || e.isSettling(id) {
 			continue
 		}
+		// 停滞看门狗跳过暂停/排队任务（内部版 v0.12.69 取长，批六 A13）：暂停期间
+		// 不写停滞活动与 autopilot_events（否则恢复后挂着一段虚假停滞史）。
+		if t.lifecycleSnapshot().Paused {
+			continue
+		}
 		inflight := e.inflightCount(id) > 0 || e.ActiveLLMCalls(id) > 0
 		if !st.Unmet() { // 目标已全部达成：看门狗退场
 			e.autoTrack.Delete(id)

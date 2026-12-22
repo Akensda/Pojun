@@ -222,8 +222,15 @@ func AddFindingTrafficTx(tx *sql.Tx, findingID int64, prepared []PreparedTraffic
 		if _, err := tx.Exec(`UPDATE traffic_evidence_snapshots SET unreferenced_at=NULL WHERE id=$1`, item.Snapshot.ID); err != nil {
 			return err
 		}
+		// 显式 proof 升级（内部版 v0.12.69 取长，批六 A8）：合并/重绑携带 proof 时
+		// 升级角色并替换备注——否则源的 proof 撞上目标已有的自动 supporting 会被
+		// DO NOTHING 静默吞掉（证据降级）；非 proof 冲突不降级目标已有 proof。
 		res, err := tx.Exec(`INSERT INTO finding_traffic_bindings(finding_id,snapshot_id,role,note,position)
-VALUES($1,$2,$3,$4,$5) ON CONFLICT(finding_id,snapshot_id) DO NOTHING`, findingID, item.Snapshot.ID, item.Ref.Role, item.Ref.Note, position)
+VALUES($1,$2,$3,$4,$5)
+ON CONFLICT(finding_id,snapshot_id) DO UPDATE SET
+    role='proof', note=EXCLUDED.note
+WHERE EXCLUDED.role='proof'
+  AND (finding_traffic_bindings.role <> 'proof' OR finding_traffic_bindings.note IS DISTINCT FROM EXCLUDED.note)`, findingID, item.Snapshot.ID, item.Ref.Role, item.Ref.Note, position)
 		if err != nil {
 			return err
 		}

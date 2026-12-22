@@ -1115,9 +1115,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/tasks/{id}/constraints/{cid}", s.editConstraint)    // 约束管理:修改约束
 	mux.HandleFunc("DELETE /api/tasks/{id}/constraints/{cid}", s.deleteConstraint) // 约束管理:删除约束
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
-	mux.HandleFunc("POST /api/tasks/{id}/finish", s.finishTaskManual) // 人工结束任务收口（autopilot 无限循环修复，批四 P1）
-	mux.HandleFunc("POST /api/tasks/{id}/restart", s.restartTask)     // 超时任务重启（issue #110：timeout → running 续跑）
-	mux.HandleFunc("POST /api/tasks/{id}/autopilot", s.taskAutopilot) // 一键自主推进（开关 + 可选恢复）
+	mux.HandleFunc("POST /api/tasks/{id}/finish", s.finishTaskManual)             // 人工结束任务收口（autopilot 无限循环修复，批四 P1）
+	mux.HandleFunc("POST /api/tasks/{id}/restart", s.restartTask)                 // 超时任务重启（issue #110：timeout → running 续跑）
+	mux.HandleFunc("POST /api/tasks/{id}/autopilot", s.taskAutopilot)             // 一键自主推进（开关 + 可选恢复）
 	mux.HandleFunc("GET /api/tasks/{id}/autopilot/events", s.taskAutopilotEvents) // 自主推进事件时间线（v0.4.68 补页面）
 	mux.HandleFunc("PUT /api/tasks/{id}/llm", s.updateTaskLLMProfiles)
 	mux.HandleFunc("GET /api/tasks/{id}/llm/resolution", s.taskLLMResolutionHandler)
@@ -1952,6 +1952,15 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// 掩码回传保护（批六 A5）：前端回显的是掩码后的代理，提交 *** 形态时保留旧值不覆盖
+	if preserveMaskedProxy(req.Proxy) {
+		s.cfgMu.Lock()
+		prev := s.llmCfg
+		s.cfgMu.Unlock()
+		if prev.Proxy != "" {
+			req.Proxy = prev.Proxy
+		}
+	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
 	cfg.RatePerSecond, cfg.RatePerMinute = req.RatePerSecond, req.RatePerMinute
 	cfg.ThinkingType = req.ThinkingType
@@ -1996,18 +2005,18 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 // testLLM makes a real minimal completion to verify the config works.
 func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Provider         string `json:"provider"`
-		Model            string `json:"model"`
-		BaseURL          string `json:"base_url"`
-		Proxy            string `json:"proxy"`
-		APIKey           string `json:"api_key"`
-		ThinkingType     string `json:"thinking_type"`
-		ReasoningEffort  string `json:"reasoning_effort"`
-		ProfileID        *int64 `json:"profile_id"`         // 测已存 profile 时传入：api_key 为空则用它存的 key
-		Streaming        *bool  `json:"streaming"`          // 省略=流式，与保存 profile 时同一套默认
-		SessionHeaderKey string `json:"session_header_key"` // 非空=测试时也带该自定义会话头，值为一次性随机 session id
-		StripHistoryThinking bool `json:"strip_history_thinking"` // 测试请求同样剥离历史 thinking，与真实运行一致
-		UserAgent        string `json:"user_agent"`         // 非空=测试请求也用这个 UA；空=该 profile 存的值/默认
+		Provider             string `json:"provider"`
+		Model                string `json:"model"`
+		BaseURL              string `json:"base_url"`
+		Proxy                string `json:"proxy"`
+		APIKey               string `json:"api_key"`
+		ThinkingType         string `json:"thinking_type"`
+		ReasoningEffort      string `json:"reasoning_effort"`
+		ProfileID            *int64 `json:"profile_id"`             // 测已存 profile 时传入：api_key 为空则用它存的 key
+		Streaming            *bool  `json:"streaming"`              // 省略=流式，与保存 profile 时同一套默认
+		SessionHeaderKey     string `json:"session_header_key"`     // 非空=测试时也带该自定义会话头，值为一次性随机 session id
+		StripHistoryThinking bool   `json:"strip_history_thinking"` // 测试请求同样剥离历史 thinking，与真实运行一致
+		UserAgent            string `json:"user_agent"`             // 非空=测试请求也用这个 UA；空=该 profile 存的值/默认
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -3305,11 +3314,25 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 
 // deleteFinding removes a finding (findings row + originating exploration node).
 // id is the standalone findings-table id (DTO finding_id).
+// deleteFinding removes a finding (findings row + originating exploration node).
+// 合并主记录守卫（内部版 v0.12.64 取长，批六 A9）：仍有已合并来源（duplicate 源）
+// 的记录直接删会留下「duplicate + merged_into_id 悬空」的僵尸行——列表/统计/导出
+// 全过滤 duplicate，之后永远找不回。默认 409 要求确认；include_merged=1 才连同
+// 源记录及来源节点一起删。
 func (s *Server) deleteFinding(w http.ResponseWriter, r *http.Request) {
 	id := int64(atoiDefault(r.PathValue("id"), 0))
 	if id <= 0 {
 		writeErr(w, 400, "bad finding id")
 		return
+	}
+	includeMerged := r.URL.Query().Get("include_merged") == "1"
+	if !includeMerged {
+		var srcCount int
+		if err := s.m.pg.QueryRow(`SELECT count(*) FROM findings
+WHERE merged_into_id=$1 AND status='duplicate'`, id).Scan(&srcCount); err == nil && srcCount > 0 {
+			writeErr(w, 409, fmt.Sprintf("该记录已合并 %d 条来源记录：直接删除会留下不可见的僵尸行。确认要连源头一起删除时，请求加 include_merged=1。", srcCount))
+			return
+		}
 	}
 	n, err := s.m.pg.DeleteFinding(id)
 	if err != nil {
@@ -3319,6 +3342,16 @@ func (s *Server) deleteFinding(w http.ResponseWriter, r *http.Request) {
 	if n == 0 {
 		writeErr(w, 404, "finding not found")
 		return
+	}
+	if includeMerged {
+		// 连带删除指向本记录的 duplicate 源（含来源节点），不留僵尸行。
+		if _, err := s.m.pg.Exec(`DELETE FROM exploration_nodes WHERE id IN (
+SELECT node_id FROM findings WHERE merged_into_id=$1 AND status='duplicate')`, id); err != nil {
+			log.Printf("[findings] task 合并源节点清理失败 id=%d: %v", id, err)
+		}
+		if _, err := s.m.pg.Exec(`DELETE FROM findings WHERE merged_into_id=$1 AND status='duplicate'`, id); err != nil {
+			log.Printf("[findings] 合并源记录清理失败 id=%d: %v", id, err)
+		}
 	}
 	writeJSON(w, 200, map[string]any{"deleted": true, "id": id})
 }
@@ -4277,8 +4310,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"tavily_key_set":                strings.TrimSpace(tavilyKey) != "",
 		"web_search_base_url":           dsBaseURL, // DeepSeek 独立搜索 base_url；空=回退激活 LLM 配置
 		"web_search_api_key_set":        strings.TrimSpace(dsAPIKey) != "",
-		"web_search_model":              dsModel, // 兼容保留：原生搜索接口不使用模型，忽略
-		"web_search_proxy":              proxy,  // 独立出口代理(http/https/socks5)，空=直连
+		"web_search_model":              dsModel,                                                   // 兼容保留：原生搜索接口不使用模型，忽略
+		"web_search_proxy":              proxy,                                                     // 独立出口代理(http/https/socks5)，空=直连
 		"global_proxy":                  s.m.GlobalProxy(),                                         // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
 		"artifact_max_count":            func() int { c, _ := s.m.pg.ArtifactQuota(); return c }(), // #45/#50 证据附件限额（生效值）
 		"artifact_max_bytes":            func() int64 { _, b := s.m.pg.ArtifactQuota(); return b }(),
@@ -4413,12 +4446,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		WebSearchAPIKey  *string `json:"web_search_api_key"`  // DeepSeek 独立搜索 Key；null=不改，""=清除
 		WebSearchModel   *string `json:"web_search_model"`    // 兼容保留：原生搜索接口不使用模型，忽略
 		WebSearchProxy   *string `json:"web_search_proxy"`    // 独立出口代理(http/https/socks5)；null=不改，""=清空
-		GlobalProxy      *string `json:"global_proxy"`       // 全局出口代理(http/https/socks5)；null=不改，""=清空(直连)
-		InstallProxy     *string `json:"install_proxy"`      // 装机代理：null=不改，""=清空设置。不触发 agent 重建
-		UpdateProxy      *string `json:"update_proxy"`       // 更新专用代理；null=不改，""=清除并继承环境变量/装机/全局代理
-		UpdateMirrors    *string `json:"update_mirrors"`     // 更新镜像前缀候选（逗号/换行分隔）；null=不改，""=清空只用内置探测表
-		PythonInterp     *string `json:"python_interpreter"` // 自定义脚本工具的 python 解释器路径
-		Workers          *int    `json:"workers"`            // 并发工作 agent 数(>0)；对之后启动的任务生效
+		GlobalProxy      *string `json:"global_proxy"`        // 全局出口代理(http/https/socks5)；null=不改，""=清空(直连)
+		InstallProxy     *string `json:"install_proxy"`       // 装机代理：null=不改，""=清空设置。不触发 agent 重建
+		UpdateProxy      *string `json:"update_proxy"`        // 更新专用代理；null=不改，""=清除并继承环境变量/装机/全局代理
+		UpdateMirrors    *string `json:"update_mirrors"`      // 更新镜像前缀候选（逗号/换行分隔）；null=不改，""=清空只用内置探测表
+		PythonInterp     *string `json:"python_interpreter"`  // 自定义脚本工具的 python 解释器路径
+		Workers          *int    `json:"workers"`             // 并发工作 agent 数(>0)；对之后启动的任务生效
 		// 冷节点压缩的输出预算与墙钟上限。null=不改，<=0=恢复默认。
 		// 见 agent.Compactor.outTokens:思考型模型的思考长度随 max_tokens 预算
 		// 线性膨胀,预算给小了模型会一直想、正文一个字都吐不出来。
@@ -4453,10 +4486,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		ArtifactMaxCount *int   `json:"artifact_max_count"`
 		ArtifactMaxBytes *int64 `json:"artifact_max_bytes"`
 		// 授权边界守卫与跨任务去重（v0.4.63）。
-		ScopeWriteGuard      *bool `json:"scope_write_guard"`
+		ScopeWriteGuard      *bool   `json:"scope_write_guard"`
 		ScopeAutoApprove     *string `json:"scope_auto_approve"` // off/covered/all：Agent 申请范围自动批准口径
-		ScopeInheritWrites   *bool `json:"scope_inherit_writes"`
-		NotifyCrossTaskDedup *bool `json:"notify_cross_task_dedup"`
+		ScopeInheritWrites   *bool   `json:"scope_inherit_writes"`
+		NotifyCrossTaskDedup *bool   `json:"notify_cross_task_dedup"`
 		// 纵深缺口提醒（v0.4.63）。
 		DepthNudgeEnabled *bool `json:"depth_nudge_enabled"`
 		// 自主推进（v0.4.68）：默认开关 / 停滞窗口 / deadline 延长上限 / 续杯波次。
