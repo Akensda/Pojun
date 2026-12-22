@@ -374,7 +374,9 @@ func (e *Engine) StopTask(taskID string) {
 	e.settling.Delete(taskID)
 	e.deadline.Delete(taskID)
 	e.stamped.Delete(taskID)
-	e.inflight.Delete(taskID)
+	// inflight 条目保留（内部版 v0.12.69 取长，批六 A6）：脱离 runtime waitgroup 的
+	// 在跑操作（bootstrap/人工消息直投/ManualFinishTask 收尾协程）结束时仍会
+	// decInflight——Delete 会让它们 LoadOrStore 新建计数再减成 -1，静默期误判。
 	e.coordStarted.Delete(taskID)
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
@@ -1607,6 +1609,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 领取后回退失败: %v", name, t.ID, intent.ID, err)
+			e.retryIntentTerminalAsync(t.Store, intent.ID, "open", "", t.Notify)
 		}
 		return true
 	}
@@ -1770,6 +1773,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	if ectx.Err() != nil && taskExecutionPaused(context.Cause(ectx)) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 任务暂停回退失败: %v", name, t.ID, intent.ID, err)
+			e.retryIntentTerminalAsync(t.Store, intent.ID, "open", "", t.Notify)
 		}
 		return true
 	}
@@ -1824,6 +1828,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	if ectx.Err() != nil && !e.isSettling(t.ID) && !isTerminalStatus(e.m.TaskStatus(t.ID)) && !killed {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 服务停止回退失败: %v", name, t.ID, intent.ID, err)
+			e.retryIntentTerminalAsync(t.Store, intent.ID, "open", "", t.Notify)
 		} else {
 			_ = t.Store.SetIntentStopReason(intent.ID, db.IntentStopShutdown)
 		}
@@ -1999,7 +2004,9 @@ func taskExecutionPaused(cause error) bool {
 	}
 	switch abort.Code {
 	case "paused_by_user", "paused_by_orchestrator", "paused_on_reload", "paused_race_guard",
-		"queued_for_admission", "llm_unavailable_queued", "task_deleted":
+		"queued_for_admission", "llm_unavailable_queued", "task_deleted", "paused_egress_unreachable":
+		// paused_egress_unreachable 归入任务暂停类取消（内部版 v0.12.69 取长，批六 A10）：
+		// 熔断自动暂停时在跑意图回退 open，而不是记成服务停止。
 		return true
 	default:
 		return false

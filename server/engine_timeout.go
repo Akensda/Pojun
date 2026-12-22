@@ -79,7 +79,16 @@ func (e *Engine) beginTaskOperation(taskID string) bool {
 	return true
 }
 
-func (e *Engine) decInflight(taskID string) { atomic.AddInt64(e.inflightCounter(taskID), -1) }
+// decInflight 只减已存在的计数（内部版 v0.12.69 取长，批六 A6）：脱离 runtime
+// waitgroup 的操作（bootstrap 目标拆解协程、人工消息直投、ManualFinishTask 收尾
+// 协程等）收尾时递减的是同一个计数；StopTask 清理时不能 Delete 条目——否则
+// 之后仍在跑的操作结束时 LoadOrStore 会新建计数再被减成 -1，让
+// waitTaskQuiescent/inflightCount 永远等不到 0（甚至误判为有在跑）。
+func (e *Engine) decInflight(taskID string) {
+	if p, ok := e.inflight.Load(taskID); ok {
+		atomic.AddInt64(p.(*int64), -1)
+	}
+}
 func (e *Engine) inflightCount(taskID string) int64 {
 	return atomic.LoadInt64(e.inflightCounter(taskID))
 }
