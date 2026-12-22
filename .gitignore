@@ -64,3 +64,5 @@ peers/
 .video_agent/
 agent/http/untrusted/
 web/screenshots/
+
+.next/
